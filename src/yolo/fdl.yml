@@ -1,0 +1,19 @@
+functions:
+  oscar:
+    - localhost-oidc-grycap:
+        name: ai4eosc-yolo-raw-local
+        image: ai4oshub/ai4os-yolov8-torch:latest
+        cpu: "2.0"
+        memory: 4Gi
+        script: script.sh
+        log_level: CRITICAL
+        environment:
+          variables:
+            DEEPAAS_ACCEPT: image/png
+        input:
+          - storage_provider: minio.default
+            path: ai4eosc-yolo-raw-local/inputs
+        output:
+          - storage_provider: minio.default
+            path: ai4eosc-yolo-raw-local/outputs
+        visibility: private
