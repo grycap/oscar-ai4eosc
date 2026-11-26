@@ -5,7 +5,7 @@ functions:
         image: ai4oshub/ai4os-yolov8-torch:latest
         cpu: "2.0"
         memory: 4Gi
-        script: script.sh
+        script: ../../src/script.sh
         log_level: CRITICAL
         environment:
           variables:

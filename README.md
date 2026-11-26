@@ -4,11 +4,11 @@ This repository provides a reusable wrapper for running AI4EOSC/DEEPaaS models a
 
 ## Repository contents
 
-- `src/yolo/script.sh` — generic wrapper that runs `deepaas-cli predict` and routes results to OSCAR.
-- `src/yolo/fdl.yml` — YOLOv8 example service definition.
-- `src/yolo/input.json` — prepared YOLOv8 request payload (generated; may need to be regenerated for a different image).
+- `src/script.sh` — generic wrapper that runs `deepaas-cli predict` and routes results to OSCAR.
+- `examples/yolo/fdl.yml` — YOLOv8 example service definition; it references the shared script relative to its own directory.
+- `examples/yolo/input.json` — readable YOLO request example with embedded JPEG bytes and `file_format: jpg`; replace the image data for your own requests.
 - `tools/ai4eosc_payload.py` — dependency-free CLI for building AI4EOSC JSON requests.
-- `tests/` and `src/yolo/test_script.py` — offline tests for the payload builder and wrapper.
+- `tests/` — offline wrapper/builder tests and opt-in live model acceptance tests.
 
 ## How the wrapper handles inputs and results
 
@@ -29,7 +29,7 @@ For example, generate a YOLO request from a PNG image:
 ```sh
 python3 tools/ai4eosc_payload.py \
   --file files=PATH/TO/image.png \
-  > src/yolo/input.json
+  > request.json
 ```
 
 The resulting JSON has this shape (the actual `data` field contains the image's base64 bytes):
@@ -63,14 +63,14 @@ oscar-cli service run SERVICE_NAME \
 
 ## Deploy the YOLOv8 example
 
-The example definition is `src/yolo/fdl.yml`. It deploys service `ai4eosc-yolov8` using the YOLOv8 image, requests 2 CPU and 4 GiB of memory, and configures the input and output paths in the `ai4eosc-yolov8` bucket. Before deploying, configure the target cluster in `oscar-cli`, make sure it is ready, and ensure the user has sufficient quota and the cluster has capacity for the requested resources.
+The example definition is `examples/yolo/fdl.yml`. It deploys service `ai4eosc-yolov8` using the YOLOv8 image, requests 2 CPU and 4 GiB of memory, and configures the input and output paths in the `ai4eosc-yolov8` bucket. Before deploying, configure the target cluster in `oscar-cli`, make sure it is ready, and ensure the user has sufficient quota and the cluster has capacity for the requested resources.
 
 ```sh
 CLUSTER=localhost-oidc-grycap
 SERVICE=ai4eosc-yolov8
 
 oscar-cli cluster status --cluster "$CLUSTER"
-oscar-cli apply src/yolo/fdl.yml --cluster "$CLUSTER"
+oscar-cli apply examples/yolo/fdl.yml --cluster "$CLUSTER"
 oscar-cli service deployment status "$SERVICE" --cluster "$CLUSTER"
 ```
 
@@ -78,7 +78,7 @@ oscar-cli service deployment status "$SERVICE" --cluster "$CLUSTER"
 
 ## Invoke the YOLOv8 example
 
-The service accepts either a supported image file directly or a prepared JSON request. The examples below show both options; the JSON-specific commands use `src/yolo/input.json`.
+The service accepts either a supported image file directly or a prepared JSON request. The examples below show both options; the JSON-specific commands use `examples/yolo/input.json`.
 
 
 ### Synchronous invocation
@@ -87,13 +87,13 @@ Pass the JSON file directly to `service run`. Do not base64-encode it yourself: 
 
 ```sh
 oscar-cli service run "$SERVICE" \
-  --file-input src/yolo/input.json \
-  --output src/yolo/prediction.png \
+  --file-input examples/yolo/input.json \
+  --output examples/yolo/prediction.png \
   --decode-output \
   --cluster "$CLUSTER"
 ```
 
-The expected result for this FDL is `src/yolo/prediction.png`. Other models may return JSON or a different media type; choose the output filename and decoding behavior to match the deployed wrapper and actual response.
+The expected result for this FDL is `examples/yolo/prediction.png`. Other models may return JSON or a different media type; choose the output filename and decoding behavior to match the deployed wrapper and actual response.
 
 ### Asynchronous bucket-triggered invocation
 
@@ -102,7 +102,7 @@ Upload the prepared JSON—not the original image—to the configured input path
 ```sh
 INPUT_STEM=prediction-json-001
 
-oscar-cli bucket put-file ai4eosc-yolov8 src/yolo/input.json \
+oscar-cli bucket put-file ai4eosc-yolov8 examples/yolo/input.json \
   "inputs/${INPUT_STEM}.json" \
   --cluster "$CLUSTER"
 ```
@@ -121,7 +121,7 @@ For this YOLO FDL, a successful prediction produces `outputs/<INPUT_STEM>.png` a
 ```sh
 oscar-cli service get-file "$SERVICE" minio.default \
   "ai4eosc-yolov8/outputs/${INPUT_STEM}.png" \
-  "src/yolo/${INPUT_STEM}.png" \
+  "examples/yolo/${INPUT_STEM}.png" \
   --cluster "$CLUSTER"
 ```
 
@@ -139,7 +139,7 @@ IMAGE=PATH/TO/image.png
 
 oscar-cli service run "$SERVICE" \
   --file-input "$IMAGE" \
-  --output src/yolo/prediction.png \
+  --output examples/yolo/prediction.png \
   --decode-output \
   --cluster "$CLUSTER"
 ```
@@ -167,5 +167,23 @@ The tests mock `deepaas-cli`; they validate payload construction and wrapper beh
 
 ```sh
 python3 -m unittest discover -s tests -p 'test_*.py' -v
-python3 -m unittest discover -s src/yolo -p 'test_*.py' -v
 ```
+
+Or use `make test-offline` (no cluster access). Run `make` to list the available targets.
+
+## Live model acceptance tests (opt-in)
+
+`tests/models.json` lists Plants Classification and YOLOv8, their source image URLs and SHA-256 hashes, file arguments, resources, optional `deepaas_accept` and expected result format. Test images come from the corresponding OSCAR Hub crates. The upstream YOLO fixture is named `input.png` but contains JPEG bytes, so it is stored as `tests/images/yolo.jpg` here. The `examples/yolo/` FDL and JSON payload remain a separate, human-readable example.
+
+Plants Classification has `deepaas_accept: null`: its prediction interface returns class labels and probabilities as JSON and does not offer an annotated-image output. Setting `image/png` for this model would cause a prediction failure, not create an annotated image. YOLOv8 has `deepaas_accept: "image/png"`; its FDL passes `DEEPAAS_ACCEPT: image/png` to request the model-generated annotated PNG. `result_format` tells the test which output artifact to verify (`json` or `png`), independently of whether `--accept` is supplied.
+
+The runner builds and uses the sibling `../oscar-cli` development checkout automatically when present (Go required); otherwise it requires a sufficiently recent `oscar-cli` on `PATH` and checks its capabilities before touching the cluster. This command creates a **new private service and bucket**, runs synchronous predictions, uploads the raw image and a freshly built JSON request to trigger asynchronous jobs, and retains the service, jobs, objects and local artifacts for inspection. It never deletes or overwrites an existing service. Budget for image pulls and CPU/memory quota; do not run it from ordinary offline CI:
+
+```sh
+python3 tools/test_models.py --model plants-classification \
+  --cluster localhost-oidc-grycap
+```
+
+For **all models** in `tests/models.json`, run `make test`; to select a model or cluster, use `make test MODEL=plants-classification CLUSTER=localhost-oidc-grycap`. This is a live, state-changing test: it creates and retains one service and bucket per model. To repeat the invocations against an existing test-owned service without another deployment, use `make test MODEL=plants-classification RESUME=<service-name>`.
+
+The runner prints four case results (`image-sync`, `image-async`, `json-sync`, `json-async`) and stores private FDL, payload and predictions in ignored `tests/results/<service>/`. A zero exit code requires all four predictions to satisfy their model's contract: Plants must return `status: OK` and nonempty labels/probabilities, while YOLO must return a complete PNG with image data. PNG validation checks the file structure, **not** that the annotations are visually correct. Deployment readiness or a `.log` alone is insufficient. If an invocation fails after deployment, use `--resume <service-name> --model <model-id>` to reuse only a service with a matching test-owned FDL and image (it skips `apply` but repeats the invocations). CLI failures show a short redacted error rather than credentials or raw responses. Pass `--ready-timeout` and `--job-timeout` (seconds) to allow for cold starts. Clean up only the named test-owned service and its storage objects after reviewing them, using the relevant OSCAR cluster profile and an explicit deletion decision.
