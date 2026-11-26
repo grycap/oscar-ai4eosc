@@ -168,6 +168,18 @@ class GenericScriptTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(json.loads(proc.stdout)["name"], "bear")
 
+    def test_built_json_runs_through_wrapper(self):
+        image = self.root / "bear.jpg"
+        image.write_bytes(JPEG)
+        builder = SCRIPT.parents[2] / "tools" / "ai4eosc_payload.py"
+        prepared = subprocess.run(["python3", str(builder), "--file", f"files={image}"],
+                                  capture_output=True, text=True)
+        self.assertEqual(prepared.returncode, 0, prepared.stderr)
+        proc = self.run_script("request.json", prepared.stdout.encode(), accept="image/png")
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertTrue((self.output_dir / "request.png").read_bytes().startswith(PNG[:8]))
+        self.assertTrue((self.output_dir / "request.log").exists())
+
     def test_json_with_base64_file_is_preserved(self):
         payload = {"oscar-files": [{"key": "files", "file_format": "jpg",
                                     "data": base64.b64encode(JPEG).decode()}]}
