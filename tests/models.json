@@ -22,7 +22,7 @@
       "repository": "https://github.com/ai4os-hub/ai4os-yolo-torch",
       "image": "ai4oshub/ai4os-yolov8-torch:latest",
       "cpu": "2.0",
-      "memory": "4Gi",
+      "memory": "2Gi",
       "file_argument": "files",
       "test_image": "tests/images/yolo.jpg",
       "test_image_url": "https://raw.githubusercontent.com/grycap/oscar-hub/main/crates/yolov8/input.png",
