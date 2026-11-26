@@ -9,7 +9,9 @@ import unittest
 from typing import Optional
 
 
-SCRIPT = Path(__file__).with_name("script.sh")
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "src" / "script.sh"
+YOLO_FDL = ROOT / "examples" / "yolo" / "fdl.yml"
 MOCK = '''#!/usr/bin/env python3
 import json
 import os
@@ -44,15 +46,14 @@ PNG = b"\x89PNG\r\n\x1a\nfake-png"
 
 
 class GenericScriptTest(unittest.TestCase):
-    def test_yolo_fdl_references_sibling_script(self):
-        fdl = SCRIPT.with_name("fdl.yml")
-        script_line = next(line for line in fdl.read_text().splitlines()
+    def test_yolo_fdl_references_shared_script(self):
+        script_line = next(line for line in YOLO_FDL.read_text().splitlines()
                            if line.strip().startswith("script:"))
         referenced = script_line.split(":", 1)[1].strip()
-        self.assertEqual((fdl.parent / referenced).resolve(), SCRIPT.resolve())
+        self.assertEqual((YOLO_FDL.parent / referenced).resolve(), SCRIPT.resolve())
 
     def test_yolo_fdl_requests_png_and_omits_other_optional_configuration(self):
-        fdl = SCRIPT.with_name("fdl.yml").read_text()
+        fdl = YOLO_FDL.read_text()
         self.assertIn("        environment:\n          variables:\n            DEEPAAS_ACCEPT: image/png\n", fdl)
         lines = fdl.splitlines()
         forbidden = {"labels", "synchronous", "file_stage_in"}
@@ -167,6 +168,18 @@ class GenericScriptTest(unittest.TestCase):
         proc = self.run_script("api_event_file", JPEG)
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(json.loads(proc.stdout)["name"], "bear")
+
+    def test_built_json_runs_through_wrapper(self):
+        image = self.root / "bear.jpg"
+        image.write_bytes(JPEG)
+        builder = ROOT / "tools" / "ai4eosc_payload.py"
+        prepared = subprocess.run(["python3", str(builder), "--file", f"files={image}"],
+                                  capture_output=True, text=True)
+        self.assertEqual(prepared.returncode, 0, prepared.stderr)
+        proc = self.run_script("request.json", prepared.stdout.encode(), accept="image/png")
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertTrue((self.output_dir / "request.png").read_bytes().startswith(PNG[:8]))
+        self.assertTrue((self.output_dir / "request.log").exists())
 
     def test_json_with_base64_file_is_preserved(self):
         payload = {"oscar-files": [{"key": "files", "file_format": "jpg",
