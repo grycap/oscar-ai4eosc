@@ -76,13 +76,17 @@ class GenericScriptTest(unittest.TestCase):
 
     def run_script(self, name, data, *, file_arg: Optional[str] = None,
                    accept: Optional[str] = None, min_version: Optional[str] = None,
-                   mock_version="2.5.1-dev", binary_output=False, fail=False):
+                   mock_version="2.5.1-dev", binary_output=False, fail=False,
+                   storage_object_key=None):
         path = self.input_dir / name
         path.write_bytes(data)
         env = dict(os.environ, INPUT_FILE_PATH=str(path),
                    TMP_OUTPUT_DIR=str(self.output_dir),
                    PATH=str(self.bin_dir) + os.pathsep + os.environ["PATH"])
         env.pop("TMP_INPUT_DIR", None)
+        env.pop("STORAGE_OBJECT_KEY", None)
+        if storage_object_key is not None:
+            env["STORAGE_OBJECT_KEY"] = storage_object_key
         if file_arg is None:
             env.pop("DEEPAAS_INPUT_FILE_ARG", None)
         else:
@@ -164,10 +168,22 @@ class GenericScriptTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout)
         self.assertTrue((self.output_dir / "request.json").exists())
 
-    def test_api_gateway_returns_json_on_stdout(self):
-        proc = self.run_script("api_event_file", JPEG)
+    def test_bucket_object_with_sync_prefix_keeps_log(self):
+        proc = self.run_script("event-file-bear.jpg", JPEG,
+                               storage_object_key="inputs/event-file-bear.jpg")
         self.assertEqual(proc.returncode, 0)
-        self.assertEqual(json.loads(proc.stdout)["name"], "bear")
+        self.assertTrue((self.output_dir / "event-file-bear.json").exists())
+        self.assertTrue((self.output_dir / "event-file-bear.log").exists())
+
+    def test_json_accept_override_checks_effective_mime(self):
+        payload = {"oscar-files": [{"key": "files", "file_format": "jpg",
+                                    "data": base64.b64encode(JPEG).decode()}],
+                   "accept": "image/jpeg"}
+        proc = self.run_script("request.json", json.dumps(payload).encode(),
+                               accept="image/png", binary_output=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse((self.output_dir / "request.png").exists())
+        self.assertIn("does not match requested accept", (self.output_dir / "request.log").read_text())
 
     def test_built_json_runs_through_wrapper(self):
         image = self.root / "bear.jpg"

@@ -14,7 +14,7 @@ This repository provides a reusable wrapper for running AI4EOSC/DEEPaaS models a
 
 The wrapper accepts either a raw staged file or a JSON object containing model options. For file inputs in JSON, `oscar-files` is an array of entries with `key`, `file_format` and base64-encoded `data`. The `key` identifies the model's file argument: YOLOv8 uses `files`, but other models may use a different argument or multiple file arguments. Check the model's help or schema rather than assuming its arguments.
 
-For raw files, the wrapper uses the DEEPaaS `--files` option by default. Set the optional `DEEPAAS_INPUT_FILE_ARG` environment variable (without the leading `--`) for models that use another file argument. Bucket inputs retain their filename extension. Synchronous OSCAR `/run/` inputs do not retain the original filename, so the wrapper recognizes JPEG, PNG, GIF, TIFF, WebP, BMP and MP4 from their file signatures; unknown suffixless formats are rejected.
+For raw files, the wrapper uses the DEEPaaS `--files` option by default. Set the optional `DEEPAAS_INPUT_FILE_ARG` environment variable (without the leading `--`) for models that use another file argument. Bucket inputs retain their filename extension. OSCAR Supervisor stages synchronous `/run/` inputs as `event-file-<uuid>` without the original filename and supplies `STORAGE_OBJECT_KEY` for bucket events. The wrapper recognizes JPEG, PNG, GIF, TIFF, WebP, BMP and MP4 from their file signatures for synchronous requests; unknown suffixless formats are rejected. The API Gateway event format is not a separate invocation mode of this wrapper.
 
 The optional `DEEPAAS_ACCEPT` variable requests a particular model response MIME type. In the YOLOv8 FDL it is set to `image/png`, so successful predictions produce an annotated PNG rather than the model's default JSON detections. `DEEPAAS_MIN_VERSION` is another optional setting and should only be set when a service requires a minimum DEEPaaS CLI version.
 
@@ -166,10 +166,10 @@ Use a new input stem for each run. Wait for the matching job to succeed and chec
 The tests mock `deepaas-cli`; they validate payload construction and wrapper behavior without invoking a deployed service:
 
 ```sh
-python3 -m unittest discover -s tests -p 'test_*.py' -v
+make test-unit
 ```
 
-Or use `make test-offline` (no cluster access). Run `make` to list the available targets.
+In contrast, **`make test`** runs live tests that change cluster state. Run `make` to list the available targets.
 
 ## Live model acceptance tests (opt-in)
 
