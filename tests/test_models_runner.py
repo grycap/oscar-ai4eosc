@@ -89,9 +89,74 @@ class ModelRunnerTest(unittest.TestCase):
             with self.assertRaisesRegex(runner.TestFailure, "Invalid base64"):
                 runner.validate_json(results / "json-sync.json", checks)
 
+    def test_birds_audio_direct_and_json_sync_and_bucket_paths(self):
+        model = next(item for item in runner.load_models()
+                     if item["id"] == "birds-audio-classification")
+        self.assertEqual([case["input"] for case in model["test_cases"]], ["audio", "json"])
+        self.assertEqual(model["files"][0]["argument"], "files")
+        self.assertEqual(model["files"][0]["local_path"].read_bytes()[:4], b"RIFF")
+        recorded, active_jobs = [], []
+        real_command = runner.command
+
+        def command(args, **kwargs):
+            if args[0] == runner.sys.executable:
+                return real_command(args, **kwargs)
+            recorded.append(args)
+            operation = args[1:3]
+            if operation == ["service", "list"]:
+                return "NAME IMAGE\n"
+            if operation == ["service", "deployment"]:
+                return '{"state":"ready"}'
+            if operation == ["service", "run"]:
+                source = Path(args[args.index("--file-input") + 1])
+                self.assertIn(source.suffix, {".wav", ".json"})
+                Path(args[args.index("--output") + 1]).write_text(
+                    '{"status":"OK","labels":["bird"],"probabilities":[0.9]}')
+            if operation == ["service", "logs"]:
+                return "\n".join(f"{job} Succeeded" for job in active_jobs)
+            if operation == ["bucket", "put-file"]:
+                source = Path(args[4])
+                self.assertIn(source.suffix, {".wav", ".json"})
+                self.assertEqual(Path(args[5]).suffix, source.suffix)
+                active_jobs.append("job-" + str(len(active_jobs)))
+            if operation == ["bucket", "get"]:
+                prefix = args[args.index("--prefix") + 1]
+                return json.dumps([{"Name": prefix + "json", "Size": 64}])
+            if operation == ["service", "get-file"]:
+                Path(args[-3]).write_text(
+                    '{"status":"OK","labels":["bird"],"probabilities":[0.9]}')
+            return ""
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(runner, "command", side_effect=command):
+                self.assertTrue(runner.run_model(model, ["mock-cli"], "localhost-oidc-grycap",
+                                                 Path(directory), 1, 1))
+            results = next(Path(directory).iterdir())
+            fdl = (results / "fdl.yml").read_text()
+            self.assertIn("DEEPAAS_INPUT_FILE_ARG: files", fdl)
+            self.assertNotIn("DEEPAAS_ACCEPT:", fdl)
+            payload = json.loads((results / "input.json").read_text())
+            self.assertEqual(len(payload["oscar-files"]), 1)
+            self.assertEqual(payload["oscar-files"][0]["file_format"], "wav")
+            self.assertEqual(base64.b64decode(payload["oscar-files"][0]["data"]),
+                             model["files"][0]["local_path"].read_bytes())
+            for kind in ("audio", "json"):
+                self.assertTrue((results / f"{kind}-sync.json").is_file())
+                self.assertTrue((results / f"{kind}-async.json").is_file())
+            self.assertEqual([Path(args[args.index("--file-input") + 1]).suffix
+                              for args in recorded if args[1:3] == ["service", "run"]],
+                             [".wav", ".json"])
+            self.assertEqual([Path(args[4]).suffix for args in recorded
+                              if args[1:3] == ["bucket", "put-file"]], [".wav", ".json"])
+            result = model["test_cases"][0]["result"]
+            (results / "json-sync.json").write_text(
+                '{"status":"error","labels":[],"probabilities":[]}')
+            with self.assertRaises(runner.TestFailure):
+                runner.validate_prediction(results / "json-sync.json", result)
+
     def test_configured_image_checksum_and_model(self):
         models = runner.load_models()
-        self.assertEqual([item["id"] for item in models], ["plants-classification", "yolo", "obsea-fish-detection", "ai4os-demo-app"])
+        self.assertEqual([item["id"] for item in models], ["plants-classification", "yolo", "obsea-fish-detection", "ai4os-demo-app", "birds-audio-classification"])
         self.assertEqual(models[0]["files"][0]["local_path"].read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
         cases = {case["input"]: case for case in models[0]["test_cases"]}
         self.assertIsNone(cases["image"]["accept"])
@@ -157,6 +222,16 @@ class ModelRunnerTest(unittest.TestCase):
             path = Path(directory) / "models.json"
             path.write_text(json.dumps({"models": [models[0]]}))
             with self.assertRaisesRegex(runner.TestFailure, "invalid result format or accept"):
+                runner.load_models(path)
+
+    def test_reject_two_raw_modes_for_one_model(self):
+        model = next(item for item in json.loads(runner.CONFIG.read_text())["models"]
+                     if item["id"] == "birds-audio-classification")
+        model["test_cases"].insert(0, {**model["test_cases"][0], "input": "image"})
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "models.json"
+            path.write_text(json.dumps({"models": [model]}))
+            with self.assertRaisesRegex(runner.TestFailure, "at most one raw file input"):
                 runner.load_models(path)
 
     def test_png_requires_complete_image_not_just_header(self):

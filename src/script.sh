@@ -35,6 +35,8 @@ def detected_extension(data):
         return ".tif"
     if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
         return ".webp"
+    if data.startswith(b"RIFF") and data[8:12] == b"WAVE":
+        return ".wav"
     if data.startswith(b"BM"):
         return ".bmp"
     if len(data) >= 12 and data[4:8] == b"ftyp":
