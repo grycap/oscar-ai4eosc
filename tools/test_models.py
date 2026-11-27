@@ -24,7 +24,7 @@ CLUSTER = re.compile(r"[A-Za-z0-9._-]+\Z")
 OPTION = re.compile(r"[A-Za-z][A-Za-z0-9_-]*\Z")
 IMAGE = re.compile(r"[A-Za-z0-9./:_-]+\Z")
 QUANTITY = re.compile(r"[0-9.]+(?:[A-Za-z]+)?\Z")
-RESULTS = {"json": (".json", "application/json"), "png": (".png", "image/png")}
+RESULTS = {"json": (".json", "application/json"), "png": (".png", "image/png"), "jpeg": (".jpg", "image/jpeg")}
 
 
 class TestFailure(RuntimeError):
@@ -95,18 +95,19 @@ def load_models(path=CONFIG):
         for key in ("cpu", "memory"):
             if not QUANTITY.fullmatch(model[key]):
                 raise TestFailure(f"{slug}: invalid {key}")
-        result_format = model["result_format"]
-        if result_format not in RESULTS:
-            raise TestFailure(f"{slug}: unsupported result contract")
-        accept = model.get("deepaas_accept")
-        if accept is not None and accept != RESULTS[result_format][1]:
-            raise TestFailure(f"{slug}: DEEPAAS_ACCEPT must match result_format")
-        if result_format == "json" and not isinstance(model.get("success_status"), str):
-            raise TestFailure(f"{slug}: missing JSON success status")
-        arrays = model.get("prediction_arrays", [])
-        if not isinstance(arrays, list) or not all(isinstance(x, str) and OPTION.fullmatch(x)
-                                                     for x in arrays):
-            raise TestFailure(f"{slug}: invalid prediction_arrays")
+        cases = model["test_cases"]
+        if not isinstance(cases, list) or {case.get("input") for case in cases} != {"image", "json"} or len(cases) != 2:
+            raise TestFailure(f"{slug}: test_cases must define image and json inputs exactly once")
+        for case in cases:
+            result = case.get("result", {})
+            result_format = result.get("format")
+            accept = case.get("accept")
+            if result_format not in RESULTS or (accept is not None and accept != RESULTS[result_format][1]):
+                raise TestFailure(f"{slug}: invalid result format or accept for {case['input']}")
+            validations = result.get("validation")
+            allowed = {"equals", "parallel_non_empty_arrays", "valid_image", "non_empty_array"}
+            if not isinstance(validations, list) or not validations or any(v.get("type") not in allowed for v in validations):
+                raise TestFailure(f"{slug}: invalid validation contract for {case['input']}")
         image = (ROOT / model["test_image"]).resolve()
         if not image.is_relative_to(ROOT / "tests" / "images") or not image.is_file():
             raise TestFailure(f"{slug}: test image missing or outside tests/images")
@@ -124,6 +125,7 @@ def render_fdl(model, service, cluster, directory):
     directory = directory.resolve()
     script_path = os.path.relpath(SCRIPT.resolve(), directory)
     fdl = directory / "fdl.yml"
+    image_accept = next(case["accept"] for case in model["test_cases"] if case["input"] == "image")
     fdl.write_text(
         "functions:\n  oscar:\n    - " + cluster + ":\n"
         "        name: " + service + "\n"
@@ -134,8 +136,7 @@ def render_fdl(model, service, cluster, directory):
         "        log_level: CRITICAL\n"
         "        environment:\n          variables:\n"
         "            DEEPAAS_INPUT_FILE_ARG: " + model["file_argument"] + "\n" +
-        ("            DEEPAAS_ACCEPT: " + model["deepaas_accept"] + "\n"
-         if model.get("deepaas_accept") else "") +
+        ("            DEEPAAS_ACCEPT: " + image_accept + "\n" if image_accept else "") +
         "        input:\n          - storage_provider: minio.default\n"
         "            path: " + service + "/inputs\n"
         "        output:\n          - storage_provider: minio.default\n"
@@ -153,18 +154,25 @@ def jobs(table):
     return result
 
 
-def validate_json(path, model):
+def validate_json(path, validations):
     data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or data.get("status") != model["success_status"]:
-        raise TestFailure(f"Unexpected prediction status in {path.name} (expected {model['success_status']})")
-    sizes = []
-    for field in model.get("prediction_arrays", []):
-        value = data.get(field)
-        if not isinstance(value, list) or not value:
-            raise TestFailure(f"Missing or empty {field} predictions in {path.name}")
-        sizes.append(len(value))
-    if sizes and len(set(sizes)) != 1:
-        raise TestFailure(f"Prediction array lengths disagree in {path.name}")
+    for check in validations:
+        kind = check["type"]
+        if kind == "non_empty_array":
+            if not isinstance(data, list) or not data:
+                raise TestFailure(f"Expected a nonempty JSON array in {path.name}")
+        elif kind == "equals":
+            value = data
+            for key in check["path"].split("."):
+                value = value.get(key) if isinstance(value, dict) else None
+            if value != check["value"]:
+                raise TestFailure(f"Unexpected value at {check['path']} in {path.name}")
+        elif kind == "parallel_non_empty_arrays":
+            arrays = [data.get(field) if isinstance(data, dict) else None for field in check["paths"]]
+            if any(not isinstance(value, list) or not value for value in arrays):
+                raise TestFailure(f"Missing or empty prediction arrays in {path.name}")
+            if len({len(value) for value in arrays}) != 1:
+                raise TestFailure(f"Prediction array lengths disagree in {path.name}")
     return data
 
 
@@ -203,11 +211,20 @@ def validate_png(path):
         raise TestFailure(f"Invalid PNG image data: {path.name}") from exc
 
 
-def validate_prediction(path, model):
-    if model["result_format"] == "png":
-        validate_png(path)
-    else:
-        validate_json(path, model)
+def validate_prediction(path, result):
+    result_format = result["format"]
+    validations = result["validation"]
+    for check in validations:
+        if check["type"] == "valid_image":
+            if result_format == "png":
+                validate_png(path)
+            elif result_format == "jpeg":
+                data = path.read_bytes()
+                if len(data) < 4 or not data.startswith(bytes.fromhex("ffd8ff")) or not data.endswith(bytes.fromhex("ffd9")):
+                    raise TestFailure(f"Invalid or incomplete JPEG image: {path.name}")
+        elif result_format == "json":
+            validate_json(path, validations)
+            break
 
 
 def wait_for(check, timeout, label, interval=5):
@@ -234,7 +251,7 @@ def run_model(model, cli, cluster, results, ready_timeout, job_timeout, resume=N
                 f"        image: {model['image']}\n" not in content or
                 f"    - {cluster}:\n" not in content):
             raise TestFailure("Resumed service does not match model and cluster FDL")
-        expected_accept = model.get("deepaas_accept")
+        expected_accept = next(case["accept"] for case in model["test_cases"] if case["input"] == "image")
         configured_accept = re.search(r"^\s+DEEPAAS_ACCEPT:\s*(\S+)\s*$", content, re.MULTILINE)
         if (configured_accept.group(1) if configured_accept else None) != expected_accept:
             raise TestFailure("Resumed service uses a different DEEPAAS_ACCEPT")
@@ -270,6 +287,11 @@ def run_model(model, cli, cluster, results, ready_timeout, job_timeout, resume=N
     payload.write_text(command([sys.executable, str(ROOT / "tools" / "ai4eosc_payload.py"),
                                 "--file", model["file_argument"] + "=" + str(image)]),
                        encoding="utf-8")
+    json_case = next(case for case in model["test_cases"] if case["input"] == "json")
+    if json_case["accept"]:
+        json_payload = json.loads(payload.read_text(encoding="utf-8"))
+        json_payload["accept"] = json_case["accept"]
+        payload.write_text(json.dumps(json_payload), encoding="utf-8")
     embedded = json.loads(payload.read_text())["oscar-files"][0]
     import base64
     if base64.b64decode(embedded["data"]) != image.read_bytes():
@@ -277,14 +299,16 @@ def run_model(model, cli, cluster, results, ready_timeout, job_timeout, resume=N
 
     passed = []
     failures = []
-    extension = RESULTS[model["result_format"]][0]
     for kind, source in (("image", image), ("json", payload)):
+        case = next(case for case in model["test_cases"] if case["input"] == kind)
+        result = case["result"]
+        extension = RESULTS[result["format"]][0]
         try:
             output = directory / (kind + "-sync" + extension)
             command([*cli, "service", "run", service, "--file-input", str(source),
                      "--output", str(output), "--decode-output", "--cluster", cluster],
                     timeout=job_timeout)
-            validate_prediction(output, model)
+            validate_prediction(output, result)
             passed.append(kind + "-sync")
             print(f"  PASS {kind}-sync", flush=True)
         except (TestFailure, ValueError, json.JSONDecodeError) as exc:
@@ -318,7 +342,7 @@ def run_model(model, cli, cluster, results, ready_timeout, job_timeout, resume=N
             command([*cli, "service", "get-file", service, "minio.default",
                      service + "/outputs/" + stem + extension, str(output),
                      "--cluster", cluster], timeout=120)
-            validate_prediction(output, model)
+            validate_prediction(output, result)
             passed.append(kind + "-async")
             print(f"  PASS {kind}-async job={job}", flush=True)
         except (TestFailure, ValueError, json.JSONDecodeError) as exc:

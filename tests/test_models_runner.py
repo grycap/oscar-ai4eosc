@@ -30,11 +30,43 @@ def tiny_png():
 class ModelRunnerTest(unittest.TestCase):
     def test_configured_image_checksum_and_model(self):
         models = runner.load_models()
-        self.assertEqual([item["id"] for item in models], ["plants-classification", "yolo"])
+        self.assertEqual([item["id"] for item in models], ["plants-classification", "yolo", "obsea-fish-detection"])
         self.assertEqual(models[0]["image_path"].read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
-        self.assertIsNone(models[0]["deepaas_accept"])
-        self.assertEqual(models[1]["deepaas_accept"], "image/png")
+        cases = {case["input"]: case for case in models[0]["test_cases"]}
+        self.assertIsNone(cases["image"]["accept"])
+        self.assertEqual(models[1]["test_cases"][0]["accept"], "image/png")
         self.assertEqual(models[1]["image_path"].read_bytes()[:3], b"\xff\xd8\xff")
+
+    def test_obsea_fish_uses_png_for_raw_and_json_for_wrapped_input(self):
+        model = runner.load_models()[2]
+        cases = {case["input"]: case for case in model["test_cases"]}
+        self.assertEqual(cases["image"]["accept"], "image/png")
+        self.assertEqual(cases["image"]["result"]["format"], "png")
+        self.assertEqual(cases["json"]["result"]["format"], "json")
+        self.assertEqual(cases["json"]["accept"], "application/json")
+        self.assertTrue(model["image_path"].read_bytes().startswith(bytes.fromhex("ffd8ff")))
+
+    def test_png_jpeg_and_detection_array_validation(self):
+        model = runner.load_models()[2]
+        cases = {case["input"]: case for case in model["test_cases"]}
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "result.png"
+            output.write_bytes(tiny_png())
+            runner.validate_prediction(output, cases["image"]["result"])
+            output.write_bytes(b"not png")
+            with self.assertRaises(runner.TestFailure):
+                runner.validate_prediction(output, cases["image"]["result"])
+            jpeg = Path(directory) / "result.jpg"
+            jpeg.write_bytes(bytes.fromhex("ffd8ff") + b"sample" + bytes.fromhex("ffd9"))
+            runner.validate_prediction(jpeg, {"format": "jpeg", "validation": [{"type": "valid_image"}]})
+            jpeg.write_bytes(b"not jpeg")
+            with self.assertRaises(runner.TestFailure):
+                runner.validate_prediction(jpeg, {"format": "jpeg", "validation": [{"type": "valid_image"}]})
+            output.write_text('[{"taxa":"fish"}]')
+            self.assertEqual(len(runner.validate_json(output, cases["json"]["result"]["validation"])), 1)
+            output.write_text("[]")
+            with self.assertRaises(runner.TestFailure):
+                runner.validate_json(output, cases["json"]["result"]["validation"])
 
     def test_fdl_references_the_shared_wrapper(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -52,13 +84,18 @@ class ModelRunnerTest(unittest.TestCase):
             self.assertIn("            DEEPAAS_ACCEPT: image/png", path.read_text().splitlines())
             self.assertIn("        image: ai4oshub/ai4os-yolov8-torch:latest", path.read_text().splitlines())
 
+    def test_obsea_fish_fdl_requests_png(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = runner.render_fdl(runner.load_models()[2], "ai4-obsea-test", "localhost-oidc-grycap", Path(directory))
+            self.assertIn("            DEEPAAS_ACCEPT: image/png", path.read_text().splitlines())
+
     def test_reject_mismatched_accept_and_result_format(self):
         models = runner.load_models()
-        models[0]["deepaas_accept"] = "image/png"
+        models[0]["test_cases"][0]["accept"] = "image/png"
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "models.json"
             path.write_text(json.dumps({"models": [{k: v for k, v in models[0].items() if k != "image_path"}]}))
-            with self.assertRaisesRegex(runner.TestFailure, "must match result_format"):
+            with self.assertRaisesRegex(runner.TestFailure, "invalid result format or accept"):
                 runner.load_models(path)
 
     def test_png_requires_complete_image_not_just_header(self):
@@ -66,13 +103,14 @@ class ModelRunnerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "result.png"
             output.write_bytes(png)
-            runner.validate_prediction(output, runner.load_models()[1])
+            result = runner.load_models()[1]["test_cases"][0]["result"]
+            runner.validate_prediction(output, result)
             output.write_bytes(png[:16])
             with self.assertRaises(runner.TestFailure):
-                runner.validate_prediction(output, runner.load_models()[1])
+                runner.validate_prediction(output, result)
             output.write_bytes(png[:-4] + b"oops")
             with self.assertRaises(runner.TestFailure):
-                runner.validate_prediction(output, runner.load_models()[1])
+                runner.validate_prediction(output, result)
 
     def test_yolo_runner_uses_png_for_sync_and_async(self):
         model = runner.load_models()[1]
@@ -112,18 +150,62 @@ class ModelRunnerTest(unittest.TestCase):
             self.assertTrue(all(".png" in args[-3] for args in recorded
                                 if args[1:3] == ["service", "get-file"]))
 
+    def test_obsea_fish_runner_uses_png_and_json_contracts(self):
+        model = runner.load_models()[2]
+        recorded, active_jobs = [], []
+        real_command = runner.command
+        png = tiny_png()
+
+        def command(args, **kwargs):
+            if args[0] == runner.sys.executable:
+                return real_command(args, **kwargs)
+            recorded.append(args)
+            operation = args[1:3]
+            if operation == ["service", "list"]:
+                return "NAME IMAGE" + chr(10)
+            if operation == ["service", "deployment"]:
+                return '{"state":"ready"}'
+            if operation == ["service", "run"]:
+                target = Path(args[args.index("--output") + 1])
+                target.write_bytes(png if target.suffix == ".png" else b'[{"taxa":"fish"}]')
+            if operation == ["service", "logs"]:
+                return chr(10).join(f"{job} Succeeded" for job in active_jobs)
+            if operation == ["bucket", "put-file"]:
+                active_jobs.append("job-" + str(len(active_jobs)))
+            if operation == ["bucket", "get"]:
+                prefix = args[args.index("--prefix") + 1]
+                extension = ".png" if "image-" in prefix else ".json"
+                return json.dumps([{"Name": prefix + extension.rsplit(".", 1)[-1], "Size": 20}])
+            if operation == ["service", "get-file"]:
+                destination = Path(args[-3])
+                destination.write_bytes(png if destination.suffix == ".png" else b'[{"taxa":"fish"}]')
+            return ""
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(runner, "command", side_effect=command):
+                self.assertTrue(runner.run_model(model, ["mock-cli"], "localhost-oidc-grycap",
+                                                 Path(directory), 1, 1))
+            outputs = next(Path(directory).iterdir())
+            self.assertTrue((outputs / "image-sync.png").is_file())
+            self.assertTrue((outputs / "image-async.png").is_file())
+            self.assertTrue((outputs / "json-sync.json").is_file())
+            self.assertTrue((outputs / "json-async.json").is_file())
+            payload = json.loads((outputs / "input.json").read_text())
+            self.assertEqual(payload["accept"], "application/json")
+
     def test_prediction_must_be_successful_not_just_parseable(self):
         model = runner.load_models()[0]
+        validations = model["test_cases"][0]["result"]["validation"]
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "result.json"
             output.write_text(json.dumps({"status": "error", "message": "model failed"}))
             with self.assertRaises(runner.TestFailure):
-                runner.validate_json(output, model)
+                runner.validate_json(output, validations)
             output.write_text(json.dumps({"status": "OK", "labels": ["plant"], "probabilities": [0.9]}))
-            self.assertEqual(runner.validate_json(output, model)["status"], "OK")
+            self.assertEqual(runner.validate_json(output, validations)["status"], "OK")
             output.write_text(json.dumps({"status": "OK", "labels": [], "probabilities": []}))
             with self.assertRaises(runner.TestFailure):
-                runner.validate_json(output, model)
+                runner.validate_json(output, validations)
 
     def test_job_parser_ignores_headers_and_reports_other_jobs(self):
         output = "JOB NAME  STATUS  CREATION TIME\njob-1  Running  2026-01-01\njob-2  Succeeded  2026-01-01\n"
