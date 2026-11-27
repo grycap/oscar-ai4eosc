@@ -1,6 +1,7 @@
 """Offline contract tests for the opt-in live model runner."""
 
 import importlib.util
+import base64
 from contextlib import nullcontext
 import json
 from pathlib import Path
@@ -28,14 +29,74 @@ def tiny_png():
 
 
 class ModelRunnerTest(unittest.TestCase):
+    def test_demo_app_json_only_with_three_distinct_files(self):
+        model = runner.load_models()[3]
+        self.assertEqual([item["argument"] for item in model["files"]],
+                         ["demo_image", "demo_audio", "demo_video"])
+        self.assertEqual([case["input"] for case in model["test_cases"]], ["json"])
+        recorded, active_jobs = [], []
+        real_command = runner.command
+
+        def echoed_prediction(payload):
+            data = json.loads(payload.read_text())
+            return json.dumps({**{entry["key"]: entry["data"] for entry in data["oscar-files"]},
+                               "demo_str": "some-string", "labels": ["class0"],
+                               "probabilities": [1.0]})
+
+        def command(args, **kwargs):
+            if args[0] == runner.sys.executable:
+                return real_command(args, **kwargs)
+            recorded.append(args)
+            operation = args[1:3]
+            if operation == ["service", "list"]:
+                return "NAME IMAGE\n"
+            if operation == ["service", "deployment"]:
+                return '{"state":"ready"}'
+            if operation == ["service", "run"]:
+                Path(args[args.index("--output") + 1]).write_text(
+                    echoed_prediction(Path(args[args.index("--file-input") + 1])))
+            if operation == ["service", "logs"]:
+                return "\n".join(f"{job} Succeeded" for job in active_jobs)
+            if operation == ["bucket", "put-file"]:
+                active_jobs.append("job-" + str(len(active_jobs)))
+            if operation == ["bucket", "get"]:
+                prefix = args[args.index("--prefix") + 1]
+                return json.dumps([{"Name": prefix + "json", "Size": 123}])
+            if operation == ["service", "get-file"]:
+                destination = Path(args[-3])
+                destination.write_text(echoed_prediction(destination.parent / "input.json"))
+            return ""
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(runner, "command", side_effect=command):
+                self.assertTrue(runner.run_model(model, ["mock-cli"], "localhost-oidc-grycap",
+                                                 Path(directory), 1, 1))
+            results = next(Path(directory).iterdir())
+            payload = results / "input.json"
+            entries = json.loads(payload.read_text())["oscar-files"]
+            self.assertEqual(len(entries), 3)
+            for entry, item in zip(entries, model["files"]):
+                self.assertEqual(entry["key"], item["argument"])
+                self.assertEqual(base64.b64decode(entry["data"]), item["local_path"].read_bytes())
+            self.assertTrue((results / "json-sync.json").is_file())
+            self.assertTrue((results / "json-async.json").is_file())
+            self.assertEqual(len([args for args in recorded if args[1:3] == ["service", "run"]]), 1)
+            self.assertEqual(len([args for args in recorded if args[1:3] == ["bucket", "put-file"]]), 1)
+            checks = model["test_cases"][0]["result"]["validation"]
+            corrupt = json.loads((results / "json-sync.json").read_text())
+            corrupt["demo_video"] = "not base64!"
+            (results / "json-sync.json").write_text(json.dumps(corrupt))
+            with self.assertRaisesRegex(runner.TestFailure, "Invalid base64"):
+                runner.validate_json(results / "json-sync.json", checks)
+
     def test_configured_image_checksum_and_model(self):
         models = runner.load_models()
-        self.assertEqual([item["id"] for item in models], ["plants-classification", "yolo", "obsea-fish-detection"])
-        self.assertEqual(models[0]["image_path"].read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual([item["id"] for item in models], ["plants-classification", "yolo", "obsea-fish-detection", "ai4os-demo-app"])
+        self.assertEqual(models[0]["files"][0]["local_path"].read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
         cases = {case["input"]: case for case in models[0]["test_cases"]}
         self.assertIsNone(cases["image"]["accept"])
         self.assertEqual(models[1]["test_cases"][0]["accept"], "image/png")
-        self.assertEqual(models[1]["image_path"].read_bytes()[:3], b"\xff\xd8\xff")
+        self.assertEqual(models[1]["files"][0]["local_path"].read_bytes()[:3], b"\xff\xd8\xff")
 
     def test_obsea_fish_uses_png_for_raw_and_json_for_wrapped_input(self):
         model = runner.load_models()[2]
@@ -44,7 +105,7 @@ class ModelRunnerTest(unittest.TestCase):
         self.assertEqual(cases["image"]["result"]["format"], "png")
         self.assertEqual(cases["json"]["result"]["format"], "json")
         self.assertEqual(cases["json"]["accept"], "application/json")
-        self.assertTrue(model["image_path"].read_bytes().startswith(bytes.fromhex("ffd8ff")))
+        self.assertTrue(model["files"][0]["local_path"].read_bytes().startswith(bytes.fromhex("ffd8ff")))
 
     def test_png_jpeg_and_detection_array_validation(self):
         model = runner.load_models()[2]
@@ -90,11 +151,11 @@ class ModelRunnerTest(unittest.TestCase):
             self.assertIn("            DEEPAAS_ACCEPT: image/png", path.read_text().splitlines())
 
     def test_reject_mismatched_accept_and_result_format(self):
-        models = runner.load_models()
+        models = json.loads(runner.CONFIG.read_text())["models"]
         models[0]["test_cases"][0]["accept"] = "image/png"
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "models.json"
-            path.write_text(json.dumps({"models": [{k: v for k, v in models[0].items() if k != "image_path"}]}))
+            path.write_text(json.dumps({"models": [models[0]]}))
             with self.assertRaisesRegex(runner.TestFailure, "invalid result format or accept"):
                 runner.load_models(path)
 
@@ -211,12 +272,12 @@ class ModelRunnerTest(unittest.TestCase):
         output = "JOB NAME  STATUS  CREATION TIME\njob-1  Running  2026-01-01\njob-2  Succeeded  2026-01-01\n"
         self.assertEqual(runner.jobs(output), {"job-1": "Running", "job-2": "Succeeded"})
 
-    def test_missing_image_fails_before_any_cluster_call(self):
-        models = runner.load_models()
-        models[0]["test_image_sha256"] = "0" * 64
+    def test_wrong_fixture_checksum_fails_before_any_cluster_call(self):
+        models = json.loads(runner.CONFIG.read_text())["models"]
+        models[0]["files"][0]["sha256"] = "0" * 64
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "models.json"
-            config.write_text(json.dumps({"models": [{k: v for k, v in models[0].items() if k != "image_path"}]}))
+            config.write_text(json.dumps({"models": [models[0]]}))
             with self.assertRaises(runner.TestFailure):
                 runner.load_models(config)
 

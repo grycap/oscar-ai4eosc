@@ -2,6 +2,8 @@
 """Opt-in live acceptance test for configured AI4EOSC models on OSCAR."""
 
 import argparse
+import base64
+import binascii
 from contextlib import contextmanager
 import hashlib
 import json
@@ -85,19 +87,37 @@ def load_models(path=CONFIG):
         if not NAME.fullmatch(slug) or slug in ids:
             raise TestFailure(f"Invalid or duplicate model id: {slug}")
         ids.add(slug)
-        for key in ("catalog_url", "repository", "test_image_url"):
+        for key in ("catalog_url", "repository"):
             if not model[key].startswith("https://"):
                 raise TestFailure(f"{slug}: {key} needs an HTTPS URL")
         if not IMAGE.fullmatch(model["image"]):
             raise TestFailure(f"{slug}: invalid container image")
-        if not OPTION.fullmatch(model["file_argument"]):
-            raise TestFailure(f"{slug}: invalid file argument")
+        files = model["files"]
+        if not isinstance(files, list) or not files:
+            raise TestFailure(f"{slug}: files must be a nonempty list")
+        arguments = set()
+        for item in files:
+            argument = item["argument"]
+            if not OPTION.fullmatch(argument) or argument in arguments:
+                raise TestFailure(f"{slug}: invalid or duplicate file argument")
+            arguments.add(argument)
+            if not item["url"].startswith("https://"):
+                raise TestFailure(f"{slug}: file URL needs HTTPS")
+            path = (ROOT / item["path"]).resolve()
+            if not path.is_relative_to(ROOT / "tests" / "images") or not path.is_file():
+                raise TestFailure(f"{slug}: test file missing or outside tests/images")
+            if hashlib.sha256(path.read_bytes()).hexdigest() != item["sha256"]:
+                raise TestFailure(f"{slug}: test file checksum mismatch")
+            item["local_path"] = path
         for key in ("cpu", "memory"):
             if not QUANTITY.fullmatch(model[key]):
                 raise TestFailure(f"{slug}: invalid {key}")
         cases = model["test_cases"]
-        if not isinstance(cases, list) or {case.get("input") for case in cases} != {"image", "json"} or len(cases) != 2:
-            raise TestFailure(f"{slug}: test_cases must define image and json inputs exactly once")
+        inputs = {case.get("input") for case in cases} if isinstance(cases, list) else set()
+        if not cases or not inputs <= {"image", "json"} or len(inputs) != len(cases) or "json" not in inputs:
+            raise TestFailure(f"{slug}: test_cases need json and at most one image input")
+        if "image" in inputs and len(files) != 1:
+            raise TestFailure(f"{slug}: raw image input requires exactly one file")
         for case in cases:
             result = case.get("result", {})
             result_format = result.get("format")
@@ -105,15 +125,9 @@ def load_models(path=CONFIG):
             if result_format not in RESULTS or (accept is not None and accept != RESULTS[result_format][1]):
                 raise TestFailure(f"{slug}: invalid result format or accept for {case['input']}")
             validations = result.get("validation")
-            allowed = {"equals", "parallel_non_empty_arrays", "valid_image", "non_empty_array"}
+            allowed = {"equals", "parallel_non_empty_arrays", "valid_image", "non_empty_array", "base64_sha256"}
             if not isinstance(validations, list) or not validations or any(v.get("type") not in allowed for v in validations):
                 raise TestFailure(f"{slug}: invalid validation contract for {case['input']}")
-        image = (ROOT / model["test_image"]).resolve()
-        if not image.is_relative_to(ROOT / "tests" / "images") or not image.is_file():
-            raise TestFailure(f"{slug}: test image missing or outside tests/images")
-        if hashlib.sha256(image.read_bytes()).hexdigest() != model["test_image_sha256"]:
-            raise TestFailure(f"{slug}: test image checksum mismatch")
-        model["image_path"] = image
     return models
 
 
@@ -125,7 +139,7 @@ def render_fdl(model, service, cluster, directory):
     directory = directory.resolve()
     script_path = os.path.relpath(SCRIPT.resolve(), directory)
     fdl = directory / "fdl.yml"
-    image_accept = next(case["accept"] for case in model["test_cases"] if case["input"] == "image")
+    image_accept = next((case["accept"] for case in model["test_cases"] if case["input"] == "image"), None)
     fdl.write_text(
         "functions:\n  oscar:\n    - " + cluster + ":\n"
         "        name: " + service + "\n"
@@ -135,7 +149,7 @@ def render_fdl(model, service, cluster, directory):
         "        script: " + script_path + "\n"
         "        log_level: CRITICAL\n"
         "        environment:\n          variables:\n"
-        "            DEEPAAS_INPUT_FILE_ARG: " + model["file_argument"] + "\n" +
+        "            DEEPAAS_INPUT_FILE_ARG: " + model["files"][0]["argument"] + "\n" +
         ("            DEEPAAS_ACCEPT: " + image_accept + "\n" if image_accept else "") +
         "        input:\n          - storage_provider: minio.default\n"
         "            path: " + service + "/inputs\n"
@@ -173,6 +187,14 @@ def validate_json(path, validations):
                 raise TestFailure(f"Missing or empty prediction arrays in {path.name}")
             if len({len(value) for value in arrays}) != 1:
                 raise TestFailure(f"Prediction array lengths disagree in {path.name}")
+        elif kind == "base64_sha256":
+            value = data.get(check["path"]) if isinstance(data, dict) else None
+            try:
+                raw = base64.b64decode(value, validate=True) if isinstance(value, str) else b""
+            except (ValueError, binascii.Error) as exc:
+                raise TestFailure(f"Invalid base64 at {check['path']} in {path.name}") from exc
+            if not raw or hashlib.sha256(raw).hexdigest() != check["sha256"]:
+                raise TestFailure(f"Incorrect echoed file at {check['path']} in {path.name}")
     return data
 
 
@@ -251,7 +273,7 @@ def run_model(model, cli, cluster, results, ready_timeout, job_timeout, resume=N
                 f"        image: {model['image']}\n" not in content or
                 f"    - {cluster}:\n" not in content):
             raise TestFailure("Resumed service does not match model and cluster FDL")
-        expected_accept = next(case["accept"] for case in model["test_cases"] if case["input"] == "image")
+        expected_accept = next((case["accept"] for case in model["test_cases"] if case["input"] == "image"), None)
         configured_accept = re.search(r"^\s+DEEPAAS_ACCEPT:\s*(\S+)\s*$", content, re.MULTILINE)
         if (configured_accept.group(1) if configured_accept else None) != expected_accept:
             raise TestFailure("Resumed service uses a different DEEPAAS_ACCEPT")
@@ -282,25 +304,31 @@ def run_model(model, cli, cluster, results, ready_timeout, job_timeout, resume=N
         return state == "ready"
 
     wait_for(ready, ready_timeout, "service readiness")
-    image = model["image_path"]
     payload = directory / "input.json"
+    file_specs = [spec for item in model["files"]
+                  for spec in ("--file", item["argument"] + "=" + str(item["local_path"]))]
     payload.write_text(command([sys.executable, str(ROOT / "tools" / "ai4eosc_payload.py"),
-                                "--file", model["file_argument"] + "=" + str(image)]),
+                                *file_specs]),
                        encoding="utf-8")
     json_case = next(case for case in model["test_cases"] if case["input"] == "json")
     if json_case["accept"]:
         json_payload = json.loads(payload.read_text(encoding="utf-8"))
         json_payload["accept"] = json_case["accept"]
         payload.write_text(json.dumps(json_payload), encoding="utf-8")
-    embedded = json.loads(payload.read_text())["oscar-files"][0]
-    import base64
-    if base64.b64decode(embedded["data"]) != image.read_bytes():
-        raise TestFailure("JSON payload does not contain the original image")
+    embedded = json.loads(payload.read_text())["oscar-files"]
+    if len(embedded) != len(model["files"]):
+        raise TestFailure("JSON payload has the wrong number of files")
+    for entry, item in zip(embedded, model["files"]):
+        if (entry["key"] != item["argument"] or
+                entry["file_format"] != item["local_path"].suffix[1:].lower() or
+                base64.b64decode(entry["data"], validate=True) != item["local_path"].read_bytes()):
+            raise TestFailure("JSON payload does not contain the original file")
 
     passed = []
     failures = []
-    for kind, source in (("image", image), ("json", payload)):
-        case = next(case for case in model["test_cases"] if case["input"] == kind)
+    for case in model["test_cases"]:
+        kind = case["input"]
+        source = model["files"][0]["local_path"] if kind == "image" else payload
         result = case["result"]
         extension = RESULTS[result["format"]][0]
         try:
@@ -348,7 +376,7 @@ def run_model(model, cli, cluster, results, ready_timeout, job_timeout, resume=N
         except (TestFailure, ValueError, json.JSONDecodeError) as exc:
             failures.append((kind + "-async", str(exc)))
             print(f"  FAIL {kind}-async: {exc}", flush=True)
-    print(f"RESULT {model['id']}: {len(passed)}/4 passed; "
+    print(f"RESULT {model['id']}: {len(passed)}/{2 * len(model['test_cases'])} passed; "
           f"{len(failures)} failed; retained service={service}", flush=True)
     return not failures
 

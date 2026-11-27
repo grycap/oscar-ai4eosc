@@ -7,10 +7,14 @@
       "image": "ai4oshub/plants-classification:latest",
       "cpu": "1.0",
       "memory": "2Gi",
-      "file_argument": "files",
-      "test_image": "tests/images/plants.png",
-      "test_image_url": "https://raw.githubusercontent.com/grycap/oscar-hub/main/crates/plants-classification/input.png",
-      "test_image_sha256": "c90f4c852b4b506e8a284f61362c4962840adffb58ecff15994726625f35c831",
+      "files": [
+        {
+          "argument": "files",
+          "path": "tests/images/plants.png",
+          "url": "https://raw.githubusercontent.com/grycap/oscar-hub/main/crates/plants-classification/input.png",
+          "sha256": "c90f4c852b4b506e8a284f61362c4962840adffb58ecff15994726625f35c831"
+        }
+      ],
       "test_cases": [
         {
           "input": "image",
@@ -43,10 +47,14 @@
       "image": "ai4oshub/ai4os-yolov8-torch:latest",
       "cpu": "2.0",
       "memory": "2Gi",
-      "file_argument": "files",
-      "test_image": "tests/images/yolo.jpg",
-      "test_image_url": "https://raw.githubusercontent.com/grycap/oscar-hub/main/crates/yolov8/input.png",
-      "test_image_sha256": "9e04f925d99a60a68efcc306ba11e21f41af1f55fc9eebca2c22b5aa1573540a",
+      "files": [
+        {
+          "argument": "files",
+          "path": "tests/images/yolo.jpg",
+          "url": "https://raw.githubusercontent.com/grycap/oscar-hub/main/crates/yolov8/input.png",
+          "sha256": "9e04f925d99a60a68efcc306ba11e21f41af1f55fc9eebca2c22b5aa1573540a"
+        }
+      ],
       "test_cases": [
         {
           "input": "image",
@@ -73,10 +81,14 @@
       "image": "ai4oshub/obsea-fish-detection:latest",
       "cpu": "1.0",
       "memory": "3Gi",
-      "file_argument": "files",
-      "test_image": "tests/images/obsea-fish.jpg",
-      "test_image_url": "https://raw.githubusercontent.com/grycap/oscar-hub/main/crates/fish-detector/input.jpg",
-      "test_image_sha256": "55925876ea841357787e8771d937482af288e66d890f9ac52f0a5083ade03015",
+      "files": [
+        {
+          "argument": "files",
+          "path": "tests/images/obsea-fish.jpg",
+          "url": "https://raw.githubusercontent.com/grycap/oscar-hub/main/crates/fish-detector/input.jpg",
+          "sha256": "55925876ea841357787e8771d937482af288e66d890f9ac52f0a5083ade03015"
+        }
+      ],
       "test_cases": [
         {
           "input": "image",
@@ -92,6 +104,72 @@
           "result": {
             "format": "json",
             "validation": [{ "type": "non_empty_array" }]
+          }
+        }
+      ]
+    },
+    {
+      "id": "ai4os-demo-app",
+      "catalog_url": "https://dashboard.cloud.ai4eosc.eu/catalog/modules/ai4os-demo-app",
+      "repository": "https://github.com/ai4os-hub/ai4os-demo-app",
+      "image": "ai4oshub/ai4os-demo-app:latest",
+      "cpu": "1.0",
+      "memory": "2Gi",
+      "files": [
+        {
+          "argument": "demo_image",
+          "path": "tests/images/sample-image.png",
+          "url": "https://raw.githubusercontent.com/ai4os-hub/ai4os-demo-app/a965dbd2ecb2a0f391cd24b31ed1f3dc50619a99/data/sample-image.png",
+          "sha256": "5de774ee029c14e0d062f402d05cef8c953841ccd865458409e11ad43c172dc7"
+        },
+        {
+          "argument": "demo_audio",
+          "path": "tests/images/sample-audio.wav",
+          "url": "https://raw.githubusercontent.com/ai4os-hub/ai4os-demo-app/a965dbd2ecb2a0f391cd24b31ed1f3dc50619a99/data/sample-audio.wav",
+          "sha256": "359fad906e83ff3aaec0190831fb3be0353050a3b7785bf65d67842e335e1c8b"
+        },
+        {
+          "argument": "demo_video",
+          "path": "tests/images/sample-video.mp4",
+          "url": "https://raw.githubusercontent.com/ai4os-hub/ai4os-demo-app/a965dbd2ecb2a0f391cd24b31ed1f3dc50619a99/data/sample-video.mp4",
+          "sha256": "60e00130efd79446a85dcad60927885562f2f94e7839c4df7ada0af042c92a7b"
+        }
+      ],
+      "test_cases": [
+        {
+          "input": "json",
+          "accept": null,
+          "result": {
+            "format": "json",
+            "validation": [
+              {
+                "type": "parallel_non_empty_arrays",
+                "paths": [
+                  "labels",
+                  "probabilities"
+                ]
+              },
+              {
+                "type": "equals",
+                "path": "demo_str",
+                "value": "some-string"
+              },
+              {
+                "type": "base64_sha256",
+                "path": "demo_image",
+                "sha256": "5de774ee029c14e0d062f402d05cef8c953841ccd865458409e11ad43c172dc7"
+              },
+              {
+                "type": "base64_sha256",
+                "path": "demo_audio",
+                "sha256": "359fad906e83ff3aaec0190831fb3be0353050a3b7785bf65d67842e335e1c8b"
+              },
+              {
+                "type": "base64_sha256",
+                "path": "demo_video",
+                "sha256": "60e00130efd79446a85dcad60927885562f2f94e7839c4df7ada0af042c92a7b"
+              }
+            ]
           }
         }
       ]

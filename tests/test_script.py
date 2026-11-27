@@ -197,6 +197,40 @@ class GenericScriptTest(unittest.TestCase):
         self.assertTrue((self.output_dir / "request.png").read_bytes().startswith(PNG[:8]))
         self.assertTrue((self.output_dir / "request.log").exists())
 
+    def test_demo_app_three_files_through_wrapper_sync_and_async(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("model_runner", ROOT / "tools" / "test_models.py")
+        assert spec is not None and spec.loader is not None
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        model = runner.load_models()[3]
+        builder = ROOT / "tools" / "ai4eosc_payload.py"
+        args = ["python3", str(builder)]
+        for item in model["files"]:
+            args.extend(("--file", item["argument"] + "=" + str(item["local_path"])))
+        payload = subprocess.run(args, capture_output=True, text=True, check=True).stdout
+        (self.bin_dir / "deepaas-cli").write_text('''#!/usr/bin/env python3
+import base64
+import json
+from pathlib import Path
+import sys
+args = sys.argv[1:]
+expected = {"demo_image": ".png", "demo_audio": ".wav", "demo_video": ".mp4"}
+result = {"demo_str": "some-string", "labels": ["class0"], "probabilities": [1.0]}
+for name, extension in expected.items():
+    path = Path(args[args.index("--" + name) + 1])
+    assert path.suffix == extension
+    result[name] = base64.b64encode(path.read_bytes()).decode()
+Path(args[0].split("=", 1)[1] + ".json").write_text(json.dumps(result))
+''')
+        checks = model["test_cases"][0]["result"]["validation"]
+        for name in ("event-file-demo", "demo.json"):
+            proc = self.run_script(name, payload.encode(), file_arg="demo_image",
+                                   storage_object_key="inputs/demo.json" if name.endswith(".json") else None)
+            self.assertEqual(proc.returncode, 0, proc.stdout)
+            runner.validate_json(self.output_dir / (name.removesuffix(".json") + ".json"), checks)
+        self.assertTrue((self.output_dir / "demo.log").is_file())
+
     def test_json_with_base64_file_is_preserved(self):
         payload = {"oscar-files": [{"key": "files", "file_format": "jpg",
                                     "data": base64.b64encode(JPEG).decode()}]}
