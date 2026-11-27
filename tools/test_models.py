@@ -114,10 +114,12 @@ def load_models(path=CONFIG):
                 raise TestFailure(f"{slug}: invalid {key}")
         cases = model["test_cases"]
         inputs = {case.get("input") for case in cases} if isinstance(cases, list) else set()
-        if not cases or not inputs <= {"image", "json"} or len(inputs) != len(cases) or "json" not in inputs:
-            raise TestFailure(f"{slug}: test_cases need json and at most one image input")
-        if "image" in inputs and len(files) != 1:
-            raise TestFailure(f"{slug}: raw image input requires exactly one file")
+        if (not cases or not inputs <= {"image", "audio", "json"} or
+                len(inputs) != len(cases) or "json" not in inputs or
+                {"image", "audio"} <= inputs):
+            raise TestFailure(f"{slug}: test_cases need json and at most one raw file input")
+        if inputs & {"image", "audio"} and len(files) != 1:
+            raise TestFailure(f"{slug}: raw file input requires exactly one file")
         for case in cases:
             result = case.get("result", {})
             result_format = result.get("format")
@@ -139,7 +141,7 @@ def render_fdl(model, service, cluster, directory):
     directory = directory.resolve()
     script_path = os.path.relpath(SCRIPT.resolve(), directory)
     fdl = directory / "fdl.yml"
-    image_accept = next((case["accept"] for case in model["test_cases"] if case["input"] == "image"), None)
+    raw_accept = next((case["accept"] for case in model["test_cases"] if case["input"] != "json"), None)
     fdl.write_text(
         "functions:\n  oscar:\n    - " + cluster + ":\n"
         "        name: " + service + "\n"
@@ -150,7 +152,7 @@ def render_fdl(model, service, cluster, directory):
         "        log_level: CRITICAL\n"
         "        environment:\n          variables:\n"
         "            DEEPAAS_INPUT_FILE_ARG: " + model["files"][0]["argument"] + "\n" +
-        ("            DEEPAAS_ACCEPT: " + image_accept + "\n" if image_accept else "") +
+        ("            DEEPAAS_ACCEPT: " + raw_accept + "\n" if raw_accept else "") +
         "        input:\n          - storage_provider: minio.default\n"
         "            path: " + service + "/inputs\n"
         "        output:\n          - storage_provider: minio.default\n"
@@ -273,7 +275,7 @@ def run_model(model, cli, cluster, results, ready_timeout, job_timeout, resume=N
                 f"        image: {model['image']}\n" not in content or
                 f"    - {cluster}:\n" not in content):
             raise TestFailure("Resumed service does not match model and cluster FDL")
-        expected_accept = next((case["accept"] for case in model["test_cases"] if case["input"] == "image"), None)
+        expected_accept = next((case["accept"] for case in model["test_cases"] if case["input"] != "json"), None)
         configured_accept = re.search(r"^\s+DEEPAAS_ACCEPT:\s*(\S+)\s*$", content, re.MULTILINE)
         if (configured_accept.group(1) if configured_accept else None) != expected_accept:
             raise TestFailure("Resumed service uses a different DEEPAAS_ACCEPT")
@@ -328,7 +330,7 @@ def run_model(model, cli, cluster, results, ready_timeout, job_timeout, resume=N
     failures = []
     for case in model["test_cases"]:
         kind = case["input"]
-        source = model["files"][0]["local_path"] if kind == "image" else payload
+        source = model["files"][0]["local_path"] if kind in {"image", "audio"} else payload
         result = case["result"]
         extension = RESULTS[result["format"]][0]
         try:

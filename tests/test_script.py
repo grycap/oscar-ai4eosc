@@ -34,7 +34,10 @@ file_option = "--" + os.environ.get("MOCK_FILE_ARG", "files")
 if file_option not in args:
     sys.exit(3)
 file = Path(args[args.index(file_option) + 1])
-assert file.is_file() and file.suffix in (".jpg", ".png"), file
+assert file.is_file() and file.suffix in (".jpg", ".png", ".wav"), file
+if file.suffix == ".wav":
+    audio = file.read_bytes()
+    assert audio[:4] == b"RIFF" and audio[8:12] == b"WAVE"
 if os.environ.get("MOCK_OUTPUT_PNG") or ("--accept" in args and args[args.index("--accept") + 1] == "image/png"):
     Path(out + ".png").write_bytes(bytes.fromhex("89504e470d0a1a0a") + b"mock-png")
 else:
@@ -125,6 +128,23 @@ class GenericScriptTest(unittest.TestCase):
         self.assertIn("WARNING", proc.stdout)  # supervisor captures stdout in its logs
         self.assertEqual([p.name for p in self.output_dir.iterdir()], ["event-file-123.json"])
         self.assertEqual(json.loads((self.output_dir / "event-file-123.json").read_text())["name"], "bear")
+
+    def test_raw_wav_sync_and_bucket_paths(self):
+        audio = (ROOT / "tests" / "images" / "birds2.wav").read_bytes()
+        proc = self.run_script("event-file-birds", audio)
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertEqual(json.loads((self.output_dir / "event-file-birds.json").read_text())["size"], len(audio))
+        self.assertFalse((self.output_dir / "event-file-birds.log").exists())
+
+        proc = self.run_script("birds.wav", audio, storage_object_key="inputs/birds.wav")
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertEqual(json.loads((self.output_dir / "birds.json").read_text())["size"], len(audio))
+        self.assertTrue((self.output_dir / "birds.log").exists())
+
+    def test_riff_without_wave_signature_is_not_raw_wav(self):
+        proc = self.run_script("event-file-other", b"RIFF" + b"\x00" * 4 + b"NOTW" + b"data")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Cannot identify", proc.stdout)
 
     def test_async_binary_result_and_log(self):
         proc = self.run_script("bear.jpg", JPEG, accept="image/png")
@@ -230,6 +250,36 @@ Path(args[0].split("=", 1)[1] + ".json").write_text(json.dumps(result))
             self.assertEqual(proc.returncode, 0, proc.stdout)
             runner.validate_json(self.output_dir / (name.removesuffix(".json") + ".json"), checks)
         self.assertTrue((self.output_dir / "demo.log").is_file())
+
+    def test_birds_audio_payload_through_wrapper_sync_and_async(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("model_runner", ROOT / "tools" / "test_models.py")
+        assert spec is not None and spec.loader is not None
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        model = next(item for item in runner.load_models()
+                     if item["id"] == "birds-audio-classification")
+        audio = model["files"][0]["local_path"]
+        builder = ROOT / "tools" / "ai4eosc_payload.py"
+        payload = subprocess.run(["python3", str(builder), "--file", f"files={audio}"],
+                                 capture_output=True, text=True, check=True).stdout
+        (self.bin_dir / "deepaas-cli").write_text('''#!/usr/bin/env python3
+import json
+from pathlib import Path
+import sys
+args = sys.argv[1:]
+file = Path(args[args.index("--files") + 1])
+assert file.suffix == ".wav" and file.read_bytes()[:4] == b"RIFF"
+Path(args[0].split("=", 1)[1] + ".json").write_text(json.dumps({
+    "status": "OK", "labels": ["bird"], "probabilities": [0.9]}))
+''')
+        checks = model["test_cases"][0]["result"]["validation"]
+        for name in ("event-file-birds", "birds.json"):
+            proc = self.run_script(name, payload.encode(),
+                                   storage_object_key="inputs/birds.json" if name.endswith(".json") else None)
+            self.assertEqual(proc.returncode, 0, proc.stdout)
+            runner.validate_json(self.output_dir / (name.removesuffix(".json") + ".json"), checks)
+        self.assertTrue((self.output_dir / "birds.log").is_file())
 
     def test_json_with_base64_file_is_preserved(self):
         payload = {"oscar-files": [{"key": "files", "file_format": "jpg",

@@ -173,6 +173,46 @@
           }
         }
       ]
+    },
+    {
+      "id": "birds-audio-classification",
+      "catalog_url": "https://dashboard.cloud.ai4eosc.eu/catalog/modules/birds-audio-classification",
+      "repository": "https://github.com/ai4os-hub/birds-audio-classification",
+      "image": "ai4oshub/birds-audio-classification:latest",
+      "cpu": "2.0",
+      "memory": "4Gi",
+      "files": [
+        {
+          "argument": "files",
+          "path": "tests/images/birds2.wav",
+          "url": "https://raw.githubusercontent.com/ai4os-hub/ai4os-audio-classification-tf/ed377fbfb537ed157a6744af7fd0c760d973cb03/data/samples/birds2.wav",
+          "sha256": "cf97721d7930caed049e728e41980e2e56d611d12103e45c87f0738e06dc93b6"
+        }
+      ],
+      "test_cases": [
+        {
+          "input": "audio",
+          "accept": null,
+          "result": {
+            "format": "json",
+            "validation": [
+              { "type": "equals", "path": "status", "value": "OK" },
+              { "type": "parallel_non_empty_arrays", "paths": ["labels", "probabilities"] }
+            ]
+          }
+        },
+        {
+          "input": "json",
+          "accept": null,
+          "result": {
+            "format": "json",
+            "validation": [
+              { "type": "equals", "path": "status", "value": "OK" },
+              { "type": "parallel_non_empty_arrays", "paths": ["labels", "probabilities"] }
+            ]
+          }
+        }
+      ]
     }
   ]
 }
