@@ -261,7 +261,9 @@ def wait_for(check, timeout, label, interval=5):
     raise TestFailure(f"Timed out waiting for {label}")
 
 
-def run_model(model, cli, cluster, results, ready_timeout, job_timeout, resume=None):
+def run_model(model, cli, cluster, results, ready_timeout, job_timeout, resume=None, cleanup=False):
+    if resume and cleanup:
+        raise TestFailure("Cannot clean up a resumed service")
     service = resume or "ai4-" + model["id"][:10].rstrip("-") + "-" + uuid.uuid4().hex[:7]
     directory = results / service
     if resume:
@@ -379,7 +381,18 @@ def run_model(model, cli, cluster, results, ready_timeout, job_timeout, resume=N
             failures.append((kind + "-async", str(exc)))
             print(f"  FAIL {kind}-async: {exc}", flush=True)
     print(f"RESULT {model['id']}: {len(passed)}/{2 * len(model['test_cases'])} passed; "
-          f"{len(failures)} failed; retained service={service}", flush=True)
+          f"{len(failures)} failed", flush=True)
+    if cleanup:
+        # Only newly created, test-owned services reach this path; never delete resumed services.
+        command([*cli, "service", "delete", service, "--cluster", cluster], timeout=120)
+        def removed():
+            listing = command([*cli, "service", "list", "--cluster", cluster])
+            return not any(line.split()[:1] == [service] for line in listing.splitlines())
+        wait_for(removed, 120, f"removal of {service}")
+        print(f"  REMOVED service={service}", flush=True)
+        time.sleep(10)  # Allow the deleted revision's pods time to release memory.
+    else:
+        print(f"  RETAINED service={service}", flush=True)
     return not failures
 
 
@@ -388,6 +401,7 @@ def main(argv=None):
     parser.add_argument("--model", help="model id (default: all configured models)")
     parser.add_argument("--cluster", default="localhost-oidc-grycap")
     parser.add_argument("--resume", metavar="SERVICE", help="test an existing service created by this runner without applying it again")
+    parser.add_argument("--keep-services", action="store_true", help="retain services when testing all models")
     parser.add_argument("--results-dir", type=Path, default=ROOT / "tests" / "results")
     parser.add_argument("--ready-timeout", type=int, default=420)
     parser.add_argument("--job-timeout", type=int, default=420)
@@ -409,14 +423,19 @@ def main(argv=None):
             if not info.get("oscar", {}).get("ready"):
                 raise TestFailure("OSCAR cluster is not ready")
             successful = 0
+            cleanup = len(selected) > 1 and not args.keep_services
             for model in selected:
                 try:
                     passed = run_model(model, cli, args.cluster, results, args.ready_timeout,
-                                       args.job_timeout, resume=args.resume)
+                                       args.job_timeout, resume=args.resume, cleanup=cleanup)
                 except (TestFailure, OSError, ValueError, KeyError, TypeError,
                         json.JSONDecodeError) as exc:
                     print(f"FAIL {model['id']}: {exc}", file=sys.stderr, flush=True)
                     passed = False
+                    if cleanup:
+                        print("Stopping: service may still occupy memory; inspect it before retrying.",
+                              file=sys.stderr, flush=True)
+                        break
                 successful += passed
             print(f"MODELS: {successful}/{len(selected)} passed", flush=True)
             return 0 if successful == len(selected) else 1

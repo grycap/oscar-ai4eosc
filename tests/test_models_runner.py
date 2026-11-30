@@ -384,10 +384,80 @@ class ModelRunnerTest(unittest.TestCase):
                  patch.object(runner, "development_cli", return_value=nullcontext(["dev-cli"])), \
                  patch.object(runner, "command", return_value='{"oscar":{"ready":true}}'), \
                  patch.object(runner, "run_model", side_effect=[runner.TestFailure("deploy failed"), True]) as run:
-                self.assertEqual(runner.main(["--results-dir", directory]), 1)
+                self.assertEqual(runner.main(["--results-dir", directory, "--keep-services"]), 1)
             self.assertEqual(run.call_count, 2)
             self.assertEqual([call.args[0]["id"] for call in run.call_args_list],
                              ["first", "second"])
+            self.assertTrue(all(not call.kwargs["cleanup"] for call in run.call_args_list))
+
+    def test_all_models_clean_up_and_stop_on_deployment_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            models = [{"id": "first"}, {"id": "second"}]
+            with patch.object(runner, "load_models", return_value=models), \
+                 patch.object(runner, "development_cli", return_value=nullcontext(["dev-cli"])), \
+                 patch.object(runner, "command", return_value='{"oscar":{"ready":true}}'), \
+                 patch.object(runner, "run_model", side_effect=runner.TestFailure("deploy failed")) as run:
+                self.assertEqual(runner.main(["--results-dir", directory]), 1)
+            run.assert_called_once()
+            self.assertTrue(run.call_args.kwargs["cleanup"])
+
+    def test_cleanup_deletes_only_new_service_after_invocations(self):
+        model = runner.load_models()[3]
+        real_command = runner.command
+        actions = []
+        active_jobs = []
+        service = None
+
+        def command(args, **kwargs):
+            nonlocal service
+            if args[0] == runner.sys.executable:
+                return real_command(args, **kwargs)
+            operation = args[1:3]
+            actions.append(operation)
+            if operation == ["service", "list"]:
+                return (f"{service} {model['image']}\n" if service else "NAME IMAGE\n")
+            if args[1] == "apply":
+                service = Path(args[2]).parent.name
+            if operation == ["service", "deployment"]:
+                return '{"state":"ready"}'
+            if operation == ["service", "run"]:
+                data = json.loads(Path(args[args.index("--file-input") + 1]).read_text())
+                prediction = {entry["key"]: entry["data"] for entry in data["oscar-files"]}
+                prediction.update(demo_str="some-string", labels=["class0"], probabilities=[1.0])
+                Path(args[args.index("--output") + 1]).write_text(json.dumps(prediction))
+            if operation == ["service", "logs"]:
+                return "\n".join(f"{job} Succeeded" for job in active_jobs)
+            if operation == ["bucket", "put-file"]:
+                active_jobs.append("job-1")
+            if operation == ["bucket", "get"]:
+                prefix = args[args.index("--prefix") + 1]
+                return json.dumps([{"Name": prefix + "json", "Size": 1}])
+            if operation == ["service", "get-file"]:
+                data = json.loads(next(Path(args[-3]).parent.glob("input.json")).read_text())
+                prediction = {entry["key"]: entry["data"] for entry in data["oscar-files"]}
+                prediction.update(demo_str="some-string", labels=["class0"], probabilities=[1.0])
+                Path(args[-3]).write_text(json.dumps(prediction))
+            if operation == ["service", "delete"]:
+                self.assertEqual(args[3], service)
+                service = None
+            return ""
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(runner, "command", side_effect=command), \
+                 patch.object(runner.time, "sleep") as sleep:
+                self.assertTrue(runner.run_model(model, ["mock-cli"], "localhost-oidc-grycap",
+                                                 Path(directory), 1, 1, cleanup=True))
+            sleep.assert_called_once_with(10)
+            self.assertIsNone(service)
+            self.assertLess(actions.index(["service", "get-file"]), actions.index(["service", "delete"]))
+            self.assertTrue((next(Path(directory).iterdir()) / "json-async.json").is_file())
+
+    def test_resume_rejects_cleanup_before_cli_call(self):
+        with patch.object(runner, "command") as cmd:
+            with self.assertRaisesRegex(runner.TestFailure, "Cannot clean up a resumed service"):
+                runner.run_model(runner.load_models()[0], ["mock-cli"], "localhost-oidc-grycap",
+                                 Path("unused"), 1, 1, resume="ai4-plants-cla-123abcd", cleanup=True)
+            cmd.assert_not_called()
 
     def test_cli_failure_shows_safe_error_not_response_or_credentials(self):
         failure = subprocess.CompletedProcess([], 1, "service-token-private",
